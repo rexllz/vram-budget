@@ -44,14 +44,23 @@ build_library() {
     jq -er 'select(.reason == "compiler-artifact" and .target.name == "vram_budget")
       | .filenames[] | select(endswith(".so"))'
 }
-if [[ "$(rustc -vV | sed -n 's/^host: //p')" != x86_64-unknown-linux-gnu ]]; then
-  echo "The installer targets x86-64 GNU/Linux." >&2
-  exit 1
-fi
-native="$(build_library --target x86_64-unknown-linux-gnu)"
+# Reuse the ordinary release build. Check the artifact itself in case Cargo's
+# configured default target differs from the host. Read the ELF class, byte
+# order, ET_DYN and machine fields (EM_X86_64 = 0x3e, EM_386 = 0x03).
+check_library() {
+  local header
+  header="$(od -An -v -tx1 -N20 -- "$1" | tr -d '[:space:]')"
+  if [[ "$header" != 7f454c46"$2"01*0300"$3"00 ]]; then
+    echo "Unexpected library architecture. Check Cargo's build target." >&2
+    exit 1
+  fi
+}
+native="$(build_library)"
+check_library "$native" 02 3e
 compat=''
 if [[ "${1:-}" == --with-32 ]]; then
   compat="$(build_library --target i686-unknown-linux-gnu)"
+  check_library "$compat" 01 03
 fi
 
 # Build both targets before touching the installed files. Rename each on the

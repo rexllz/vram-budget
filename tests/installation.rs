@@ -15,14 +15,17 @@ impl Staging {
         Self(root)
     }
 
-    fn run(&self, args: &[&str], success: bool) {
-        let output = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
-            .args(args)
+    fn installer(&self) -> Command {
+        let mut command = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"));
+        command
             .current_dir(&self.0)
             .env("XDG_DATA_HOME", &self.0)
-            .env("CARGO_NET_OFFLINE", "true")
-            .output()
-            .unwrap();
+            .env("CARGO_NET_OFFLINE", "true");
+        command
+    }
+
+    fn run(&self, args: &[&str], success: bool) {
+        let output = self.installer().args(args).output().unwrap();
         assert_eq!(
             output.status.success(),
             success,
@@ -73,6 +76,17 @@ fn install_update_and_remove() {
         let manifest = fs::read_to_string(layers.join("vram-budget32.json")).unwrap();
         assert!(manifest.contains("VK_LAYER_LOCAL_vram_budget_32"));
         assert!(manifest.contains("./libvram_budget32.so"));
+        let before = fs::metadata(&native).unwrap().ino();
+        let failed = stage
+            .installer()
+            .env("CARGO_BUILD_TARGET", "i686-unknown-linux-gnu")
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("Unexpected library architecture")
+        );
+        assert_eq!(fs::metadata(&native).unwrap().ino(), before);
     }
     stage.run(&["--uninstall"], true);
     stage.run(&["--uninstall"], true);

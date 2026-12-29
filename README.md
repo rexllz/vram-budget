@@ -19,7 +19,7 @@ one workaround at a time.
 ## Try it
 
 Use a regular desktop account on x86-64 GNU/Linux. Building needs Rust 1.88 or
-newer, Cargo, a system linker, Bash, GNU coreutils, sed and jq. The layer uses
+newer, Cargo, a system linker, Bash, GNU coreutils and jq. The layer uses
 [ash](https://github.com/ash-rs/ash) for Vulkan types. The optional check program
 also needs a linkable `libvulkan.so` for each architecture you test.
 
@@ -38,9 +38,9 @@ rustup target add i686-unknown-linux-gnu
 ```
 
 The default command updates only the 64-bit copy. Use `--with-32` again to
-update both. The installer builds requested targets before publishing any
-files. It replaces each library by rename, then publishes its manifest. Running
-clients keep their existing mappings.
+update both. The installer builds and verifies the architectures of all requested
+libraries before publishing any files. It replaces each library by rename, then
+publishes its manifest. Running clients keep their existing mappings.
 
 The [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md#linux-layer-discovery)
 discovers the manifests in `$XDG_DATA_HOME/vulkan/implicit_layer.d`, normally
