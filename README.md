@@ -63,7 +63,10 @@ device-local choice on at least one GPU. The second expects the graphics and
 compute layouts to match. Both compare legacy, core and KHR memory queries and
 verify heap sizes. The check creates no logical device and makes no GPU memory
 allocations of its own. An active layout alone cannot prove that a game used it.
-Live budgets can change between calls.
+Live budgets can change between calls. The host allowance line estimates how
+much room this process has for voluntary use of system RAM before Vulkan
+budget checks. It does not describe free VRAM or reserve any memory. Run it
+inside the same container or memory cgroup as the client to check its limits.
 
 For 32-bit clients add `--target i686-unknown-linux-gnu` before `--example`.
 If the active check fails, inspect the loader and the kernel's output status.
@@ -95,14 +98,20 @@ architectures for future processes.
    choice only if its Vulkan memory requirements permit both physical types.
    A strict resource in a pool rules out the flexible choice for that pool.
 3. When a client selects that choice, check its enabled features, allocation
-   size, priority, flags and live budgets. If the next request crosses the
-   margin and RAM has room, try system memory first. On a memory exhaustion
-   error, retry the original native placement.
+   size, priority, flags and live budgets. Include outstanding local requests
+   on the same device. If the next request crosses the margin and RAM has
+   room, try system memory first. Otherwise try native memory first.
+4. If a qualifying native request unexpectedly runs out of device memory,
+   allow one retry in system memory. Both paths check physical RAM, visible
+   cgroup limits and memory stalls before using the system heap. When these
+   checks block a transfer, the driver handles the original request.
 
 The target margin is one sixteenth of the local heap, capped at 1 GiB. It
 triggers a placement decision. It cannot reserve physical VRAM or move earlier
 allocations. Access over PCIe can cost frame time. Resources restricted to
 VRAM, other processes and concurrent requests can still exhaust the GPU.
+If both RAM and VRAM are tight, a request can fail and the process can
+stall or exit. The layer does not manage the kernel's OOM policy.
 
 See [the policy and its trade-offs](docs/policy.md) for exact checks, a worked
 example, related projects and a reproducible comparison.

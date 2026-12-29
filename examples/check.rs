@@ -2,6 +2,10 @@
 use ash::{Entry, Instance, khr, vk};
 use std::{ffi::CStr, process::ExitCode};
 
+#[cfg(not(test))]
+#[path = "../src/pressure.rs"]
+mod pressure;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Layout {
     id: (u32, u32),
@@ -164,6 +168,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(not(test))]
+    match pressure::allowance() {
+        Some(bytes) => println!(
+            "Host allowance before Vulkan budget checks: {} MiB",
+            bytes >> 20
+        ),
+        None => println!("Host checks unavailable. Voluntary system allocations are paused."),
+    }
     let result = probe()
         .map_err(|e| format!("Vulkan query failed: {e:?}"))
         .and_then(|(compute, graphics)| compare(compute, graphics).map_err(str::to_string));

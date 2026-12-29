@@ -12,6 +12,16 @@ The workaround operates upstream, when a Vulkan client requests memory. It
 leaves the kernel and compositor alone. Its effect depends on the workload
 offering enough flexible allocations *before* display pressure peaks.
 
+Workspaces are a useful stress case. During a slide, niri can include parts
+of neighboring workspaces in its [visible geometry](https://github.com/YaLTeR/niri/blob/v26.04/src/layout/monitor.rs#L1505-L1514).
+Its [DRM backend](https://github.com/YaLTeR/niri/blob/v26.04/src/backend/tty.rs#L1895-L1932)
+can use direct scanout when the scene permits it. Compositing a more complex
+scene can require other buffers. One uncompressed 3840 × 2160 image at four
+bytes per pixel is about 31.6 MiB before alignment. The number of images
+needed depends on the driver and the scene. The layer leaves room indirectly
+through the client's placement decisions. It does not change animations,
+intercept gestures or force a scanout mode.
+
 ## What a Vulkan client sees
 
 The manifest selects `XDG_SESSION_TYPE=wayland`. A graphics instance must
@@ -67,28 +77,71 @@ The layer reads the driver's
 A budget can change between calls. It is distinct from the physical free bytes
 reported by system monitoring tools.
 
-| Test after subtracting the incoming request | Condition to try system RAM |
+| Test after subtracting the incoming request | Condition to try system RAM first |
 | --- | --- |
-| Local budget remaining | Below `min(local heap size / 16, 1 GiB)`, with a valid nonzero budget |
+| Local budget remaining | Below `min(local heap size / 16, 1 GiB)` after accounting for other outstanding requests, with a valid nonzero budget |
 | System heap budget remaining | Greater than twice the margin |
-| Available RAM | At least one eighth of physical RAM left, based on `MemAvailable` |
+| Physical RAM | At least one eighth of `MemTotal` left, based on `MemAvailable` |
+| Each visible cgroup v2 limit | Leave at least one eighth of each finite `memory.high` and `memory.max` free, using `memory.current` at that level |
+| Memory stalls | `full avg10` below 1% globally and in each visible cgroup with pressure accounting |
 
-The RAM check runs only on potential diversions. It reads `/proc/meminfo` at
-most four times per second per process and debits each attempted allocation
-against the cached allowance. A failed read disables diversion for that sample.
-Processes have separate allowances. The check cannot guarantee free RAM across
-processes or capture every container memory limit.
+For local memory, the layer counts requests of at least 1 MiB on the same
+logical device and heap until they return, including native-only requests.
+If the driver has already included a pending request in its usage, the
+estimate can temporarily count it twice. The margin can also be consumed
+by another process. A logical device has no control over the whole GPU.
 
 For a 12 GiB heap, the margin is 768 MiB. Suppose a 128 MiB request arrives
 with 850 MiB of local budget remaining. It would leave 722 MiB, so an eligible
-allocation can go to system RAM if both system checks pass. With 960 MiB
-remaining, the same request leaves 832 MiB and stays local. A high-priority
-request stays on its native path in both cases.
+allocation can go to system RAM if the system checks pass. With 960 MiB
+remaining and no other requests in flight, the same request leaves 832 MiB
+and stays local. With another 96 MiB pending it would leave 736 MiB, below
+the margin. High-priority requests keep their native placement in all cases.
 
-The first allocation attempt in system RAM can fail. Only
-`VK_ERROR_OUT_OF_HOST_MEMORY` and `VK_ERROR_OUT_OF_DEVICE_MEMORY` trigger
-one retry using the original local type. Device loss and other errors return
-directly to the client.
+## When RAM is scarce
+
+The host allowance starts at [`MemAvailable`](https://docs.kernel.org/filesystems/proc.html)
+minus one eighth of physical RAM. Swap capacity never increases it.
+[zram](https://docs.kernel.org/admin-guide/blockdev/zram.html) stores compressed
+pages in RAM. Counting its logical capacity again could overstate headroom.
+For every visible level of the process's [cgroup v2 hierarchy](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory),
+the layer also calculates `limit − current − limit / 8`. It uses the smallest
+allowance and clamps negative values to zero. A parent slice shared with
+other programs can be the tightest constraint.
+
+The [kernel's memory pressure signal](https://docs.kernel.org/accounting/psi.html)
+reports how often all non-idle tasks in the measured group stall together.
+At or above 1% on the short moving average, the layer pauses voluntary
+transfers until a later sample is below the threshold. This is a policy
+choice. A brief spike can outrun the average. Missing optional controllers
+and PSI files are skipped. Invalid readings or errors accessing present
+controls close the RAM path for that sample.
+
+The layer samples on demand at most four times a second per process. It
+debits each attempt immediately and carries unfinished attempts into the
+next sample. It never holds the accounting lock over a driver call. Separate
+processes can race and namespace boundaries can hide limits. Existing RAM
+allocations stay in place. The driver and kernel can still page, reclaim
+or fail allocations, and an OOM handler can still terminate a process.
+
+On a system with a user systemd manager, compare the allowance in a private
+scope with that in a normal shell. This check does not fill up RAM.
+
+```sh
+cargo build --release --locked --example check
+target/release/examples/check
+systemd-run --user --scope -p MemoryHigh=256M -p MemoryMax=512M \
+  "$PWD/target/release/examples/check"
+```
+
+## Retry rules
+
+When system RAM is tried first, only `VK_ERROR_OUT_OF_HOST_MEMORY` and
+`VK_ERROR_OUT_OF_DEVICE_MEMORY` trigger one retry using the original local
+type. If a qualifying native attempt above the margin returns
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`, the same system budget and host checks
+allow one system attempt. A native host-memory failure, device loss or any
+unrecognized error returns immediately. There are at most two attempts.
 
 ## Limits
 
@@ -115,10 +168,12 @@ directly to the client.
    variable removed. Verify loader discovery in both runs. Keep sampling
    interval and window switching points the same. Alternate the order for
    repeated runs.
-3. Record physical free VRAM, display allocation errors and whether visible
-   motion resumes when switching back. Separate kernel log entries from the
-   number of visible incidents. Engine-reported FPS alone cannot confirm
-   presentation. Stop a trial if the desktop becomes unresponsive.
+3. Alternate between the game, an occupied workspace and an empty workspace.
+   Include rapid reversals while a transition is still in progress. Record
+   actual workspace changes, physical free VRAM, `MemAvailable`, memory
+   pressure and any display allocation errors. Check visible motion on return.
+   Engine-reported FPS alone cannot confirm presentation. Stop if the desktop
+   becomes unresponsive or the game leaves the intended scene.
 4. Compare frame times in representative gameplay separately, with permission
    to load a save. A successful menu test alone establishes no performance claim.
 
@@ -130,9 +185,9 @@ benchmark.
 
 | Project | Approach |
 | --- | --- |
-| [VRAM-Fallback-Layer](https://github.com/jartificer/VRAM-Fallback-Layer) | Retries failed local allocations in system memory. Its optional headroom setting can route requests earlier. It tracks compatible types from observed requirements and probes. |
-| [nvram-spillover-layer](https://github.com/1LittleDrag0n/nvram-spillover-layer) | Offers explicit system-memory and driver paging modes, spill monitoring and a separate CUDA/OptiX tool. |
-| [vram-budget-layer](https://github.com/nmyers217/vram-budget-layer) | Scales the visible budget and can remove some dedicated-allocation requests. |
+| [VRAM-Fallback-Layer](https://github.com/jartificer/VRAM-Fallback-Layer/blob/5e2e5edd3a479034166294d217834ba68d93e769/src/vram_fallback.cpp#L374-L418) | Combines a headroom check with a retry on device-memory exhaustion. Here the extra type makes compatibility explicit for whole pools and the retry also requires available RAM. |
+| [nvram-spillover-layer](https://github.com/1LittleDrag0n/nvram-spillover-layer/blob/5a127ef7387378d07cd487c1af2d16b2b415f14c/src/spillover.c#L1296-L1322) | Checks available RAM before retrying in system memory. Here proportional reserves, cgroup limits and pressure signals also constrain that decision. |
+| [vram-budget-layer](https://github.com/nmyers217/vram-budget-layer/blob/fd9113395520d379e24d25ce8d7541146170ff6d/c/vram_budget_layer.c) | Scales the visible budget and can remove some dedicated-allocation requests. Here reported budgets and dedicated allocation chains pass through unchanged. |
 | [DXVK configuration](https://github.com/doitsujin/dxvk/blob/master/dxvk.conf#L144-L152) | `dxgi.maxDeviceMemory` overrides the amount reported to DXGI clients. Clients can ignore the hint. |
 
 The focus here is preserving the display path using explicit per-resource

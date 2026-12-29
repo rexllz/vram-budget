@@ -1,10 +1,16 @@
-use super::{MemoryQuery, Proc, instance_for, loader};
+use super::{
+    MemoryQuery, Proc, instance_for, loader,
+    spill::{Heaps, Placement},
+};
 use ash::vk::{self, Handle};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, c_char},
     mem::transmute,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 // Keep small requests on the native fast path to avoid a heap query per small object.
@@ -18,6 +24,7 @@ pub(super) struct Device {
     pub(super) heaps: Option<crate::spill::Heaps>,
     physical: vk::PhysicalDevice,
     memory: Option<MemoryQuery>,
+    pending: AtomicU64,
 }
 
 static DEVICES: RwLock<BTreeMap<usize, Arc<Device>>> = RwLock::new(BTreeMap::new());
@@ -149,6 +156,7 @@ unsafe extern "system" fn create(
             heaps,
             physical,
             memory,
+            pending: AtomicU64::new(0),
         };
         DEVICES
             .write()
@@ -176,15 +184,26 @@ unsafe extern "system" fn destroy(
     }
 }
 
+// Budget snapshots can lag concurrent submissions. Count unresolved requests
+// for this device's display heap, including those that must stay local. The
+// counter protects only its byte count and holds no lock across driver calls.
+fn account<T>(pending: &AtomicU64, size: u64, submit: impl FnOnce(u64) -> T) -> T {
+    let earlier = pending.fetch_add(size, Ordering::Relaxed);
+    let result = submit(earlier);
+    pending.fetch_sub(size, Ordering::Relaxed);
+    result
+}
+
 impl Device {
-    unsafe fn target(&self, info: &vk::MemoryAllocateInfo<'_>) -> Option<u32> {
-        let heaps = self.heaps?;
-        let get = self.memory?;
-        if !heaps.flexible(info.memory_type_index)
-            || info.allocation_size < MIN_SPILL_BYTES
-            || !unsafe { crate::spill::eligible(info) }
-        {
-            return None;
+    unsafe fn placement(
+        &self,
+        heaps: Heaps,
+        get: MemoryQuery,
+        info: &vk::MemoryAllocateInfo<'_>,
+        earlier: u64,
+    ) -> Placement {
+        if !heaps.flexible(info.memory_type_index) || !unsafe { crate::spill::eligible(info) } {
+            return Placement::NativeOnly;
         }
         let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut m = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
@@ -192,9 +211,7 @@ impl Device {
         unsafe {
             get(self.physical, &mut m);
         }
-        heaps
-            .placement(&b, info.allocation_size)
-            .filter(|_| crate::host::allows(info.allocation_size))
+        heaps.placement(&b, info.allocation_size, earlier)
     }
 }
 
@@ -214,24 +231,44 @@ unsafe extern "system" fn allocate(
             return (next.allocate)(device, info, allocator, out);
         };
         let request = &*info;
-        if let Some(system) = next.target(request) {
-            let alternative = (*request).memory_type_index(system);
-            let status = (next.allocate)(device, &alternative, allocator, out);
-            if !matches!(
-                status,
-                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
-            ) {
-                return status;
-            }
+        let native = heaps.native(request.memory_type_index);
+        let attempt = |index| {
+            let adjusted = (*request).memory_type_index(index);
+            (next.allocate)(device, &adjusted, allocator, out)
+        };
+        let size = request.allocation_size;
+        let Some(get) = next.memory else {
+            return attempt(native);
+        };
+        if size < MIN_SPILL_BYTES || !heaps.on_local_heap(request.memory_type_index) {
+            return attempt(native);
         }
-        let native = (*request).memory_type_index(heaps.native(request.memory_type_index));
-        (next.allocate)(device, &native, allocator, out)
+        account(&next.pending, size, |earlier| {
+            next.placement(heaps, get, request, earlier).allocate(
+                native,
+                || crate::host::reserve(size),
+                attempt,
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_overlapping_requests_only_until_the_driver_returns() {
+        let pending = AtomicU64::new(0);
+        account(&pending, 8, |existing| {
+            assert_eq!(existing, 0);
+            std::thread::scope(|s| {
+                s.spawn(|| account(&pending, 6, |bytes| assert_eq!(bytes, 8)));
+            });
+            assert_eq!(pending.load(Ordering::Relaxed), 8);
+        });
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
     #[test]
     fn require_explicit_pageable_device_memory() {
         let mut paging = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();

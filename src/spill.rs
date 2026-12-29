@@ -8,8 +8,54 @@ pub struct Heaps {
     local: u32,
     system: u32,
     local_heap: usize,
+    local_types: u32,
     system_heap: usize,
     margin: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    NativeOnly,
+    NativeFirst(u32),
+    SystemFirst(u32),
+}
+
+impl Placement {
+    // Keep retries bounded. A driver can reject a local request before the
+    // reported budget reflects other clients' allocations. Never retry a
+    // device loss, a host OOM on the native path or an unfamiliar status.
+    pub fn allocate<R>(
+        self,
+        native: u32,
+        reserve_host: impl FnOnce() -> Option<R>,
+        mut attempt: impl FnMut(u32) -> vk::Result,
+    ) -> vk::Result {
+        match self {
+            Self::NativeOnly => attempt(native),
+            Self::NativeFirst(system) => {
+                let status = attempt(native);
+                if status == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    && let Some(_reservation) = reserve_host()
+                {
+                    return attempt(system);
+                }
+                status
+            }
+            Self::SystemFirst(system) => {
+                if let Some(_reservation) = reserve_host() {
+                    let status = attempt(system);
+                    if !matches!(
+                        status,
+                        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                            | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                    ) {
+                        return status;
+                    }
+                }
+                attempt(native)
+            }
+        }
+    }
 }
 
 impl Heaps {
@@ -28,10 +74,16 @@ impl Heaps {
         })?;
         let local_heap = types[local].heap_index as usize;
         let system_heap = types[system].heap_index as usize;
+        let local_types = types
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| ty.heap_index as usize == local_heap)
+            .fold(0u32, |bits, (i, _)| bits | (1 << i));
         Some(Self {
             local: local as u32,
             system: system as u32,
             local_heap,
+            local_types,
             system_heap,
             // Leave room for scanout, compositor copies and allocations that
             // cannot spill. Limit the cost on high-capacity cards.
@@ -68,16 +120,30 @@ impl Heaps {
         self.local == index
     }
 
+    pub fn on_local_heap(self, index: u32) -> bool {
+        self.local_types & 1u32.checked_shl(self.native(index)).unwrap_or(0) != 0
+    }
+
     pub fn placement(
         self,
         b: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
         size: u64,
-    ) -> Option<u32> {
+        in_flight: u64,
+    ) -> Placement {
         let free = |i: usize| b.heap_budget[i].saturating_sub(b.heap_usage[i]);
-        (b.heap_budget[self.local_heap] != 0
-            && free(self.local_heap).saturating_sub(size) < self.margin
-            && free(self.system_heap).saturating_sub(size) > self.margin * 2)
-            .then_some(self.system)
+        if b.heap_budget[self.local_heap] == 0
+            || free(self.system_heap).saturating_sub(size) <= self.margin * 2
+        {
+            return Placement::NativeOnly;
+        }
+        let left = free(self.local_heap)
+            .saturating_sub(in_flight)
+            .saturating_sub(size);
+        if left < self.margin {
+            Placement::SystemFirst(self.system)
+        } else {
+            Placement::NativeFirst(self.system)
+        }
     }
 }
 
@@ -118,6 +184,7 @@ pub unsafe fn eligible(info: &vk::MemoryAllocateInfo<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Placement::{NativeFirst, NativeOnly, SystemFirst};
 
     const MIB: u64 = 1 << 20;
 
@@ -217,17 +284,18 @@ mod tests {
         let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         b.heap_budget[0] = 20 << 30;
         b.heap_budget[1] = 6 << 30;
-        assert_eq!(h.placement(&b, 16 * MIB), None);
+        assert_eq!(h.placement(&b, 16 * MIB, 0), NativeFirst(0));
         b.heap_usage[1] = b.heap_budget[1] - 520 * MIB;
-        assert_eq!(h.placement(&b, 8 * MIB), None);
-        assert_eq!(h.placement(&b, 16 * MIB), Some(0));
+        assert_eq!(h.placement(&b, 8 * MIB, 0), NativeFirst(0));
+        assert_eq!(h.placement(&b, 8 * MIB, MIB), SystemFirst(0));
+        assert_eq!(h.placement(&b, 16 * MIB, 0), SystemFirst(0));
         b.heap_usage[1] = u64::MAX;
-        assert_eq!(h.placement(&b, 16 * MIB), Some(0));
+        assert_eq!(h.placement(&b, 16 * MIB, 0), SystemFirst(0));
         b.heap_usage[0] = b.heap_budget[0] - 1024 * MIB;
-        assert_eq!(h.placement(&b, 16 * MIB), None);
+        assert_eq!(h.placement(&b, 16 * MIB, 0), NativeOnly);
         b.heap_usage[0] = 0;
         b.heap_budget[1] = 0;
-        assert_eq!(h.placement(&b, 16 * MIB), None);
+        assert_eq!(h.placement(&b, 16 * MIB, 0), NativeOnly);
     }
 
     #[test]
@@ -241,11 +309,128 @@ mod tests {
             let h = Heaps::new(&m).unwrap();
             let incoming = 48 * MIB;
             b.heap_usage[1] = b.heap_budget[1] - margin * MIB - incoming;
-            assert_eq!(h.placement(&b, incoming), None);
-            assert_eq!(h.placement(&b, incoming + 1), Some(0));
+            assert_eq!(h.placement(&b, incoming, 0), NativeFirst(0));
+            assert_eq!(h.placement(&b, incoming + 1, 0), SystemFirst(0));
             b.heap_usage[0] = b.heap_budget[0] - margin * MIB * 2 - incoming - 1;
-            assert_eq!(h.placement(&b, incoming + 1), None);
+            assert_eq!(h.placement(&b, incoming + 1, 0), NativeOnly);
             b.heap_usage[0] = 0;
+        }
+    }
+
+    #[test]
+    fn account_for_all_aliases_of_the_local_heap() {
+        let h = Heaps::new(&layout()).unwrap();
+        for i in 0..5 {
+            assert_eq!(h.on_local_heap(i), i >= 2);
+        }
+        assert!(!h.on_local_heap(u32::MAX));
+    }
+
+    #[test]
+    fn never_retry_a_fatal_error_or_retry_more_than_once() {
+        use vk::Result as R;
+        let only_native = || -> Option<()> { panic!("No host read expected") };
+        for status in [R::ERROR_DEVICE_LOST, R::ERROR_UNKNOWN, R::SUCCESS] {
+            let mut attempts = Vec::new();
+            assert_eq!(
+                NativeFirst(4).allocate(2, only_native, |i| {
+                    attempts.push(i);
+                    status
+                }),
+                status
+            );
+            assert_eq!(attempts, [2]);
+            attempts.clear();
+            assert_eq!(
+                SystemFirst(4).allocate(
+                    2,
+                    || Some(()),
+                    |i| {
+                        attempts.push(i);
+                        status
+                    }
+                ),
+                status
+            );
+            assert_eq!(attempts, [4]);
+        }
+        assert_eq!(
+            NativeFirst(4).allocate(2, only_native, |_| R::ERROR_OUT_OF_HOST_MEMORY),
+            R::ERROR_OUT_OF_HOST_MEMORY
+        );
+        for (plan, expected) in [(NativeFirst(4), [2, 4]), (SystemFirst(4), [4, 2])] {
+            for second in [
+                R::SUCCESS,
+                R::ERROR_OUT_OF_DEVICE_MEMORY,
+                R::ERROR_DEVICE_LOST,
+            ] {
+                let mut attempts = Vec::new();
+                let result = plan.allocate(
+                    2,
+                    || Some(()),
+                    |i| {
+                        attempts.push(i);
+                        if attempts.len() == 1 {
+                            R::ERROR_OUT_OF_DEVICE_MEMORY
+                        } else {
+                            second
+                        }
+                    },
+                );
+                assert_eq!(result, second);
+                assert_eq!(attempts, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn keep_the_host_reservation_only_during_a_system_attempt() {
+        use std::cell::Cell;
+        struct Ticket<'a>(&'a Cell<bool>);
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.replace(false));
+            }
+        }
+        for plan in [NativeFirst(4), SystemFirst(4)] {
+            let held = Cell::new(false);
+            let mut tries = 0;
+            let result = plan.allocate(
+                2,
+                || {
+                    assert!(!held.replace(true));
+                    Some(Ticket(&held))
+                },
+                |i| {
+                    tries += 1;
+                    assert_eq!(held.get(), i == 4);
+                    match (tries, i) {
+                        (1, 2) => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                        (1, 4) => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                        _ => vk::Result::SUCCESS,
+                    }
+                },
+            );
+            assert_eq!(result, vk::Result::SUCCESS);
+            assert_eq!(tries, 2);
+            assert!(!held.get());
+        }
+    }
+
+    #[test]
+    fn a_closed_host_gate_keeps_both_paths_native() {
+        for plan in [NativeFirst(4), SystemFirst(4), NativeOnly] {
+            let mut attempts = Vec::new();
+            let r = plan.allocate(
+                2,
+                || None::<()>,
+                |i| {
+                    attempts.push(i);
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                },
+            );
+            assert_eq!(r, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            assert_eq!(attempts, [2]);
         }
     }
 
