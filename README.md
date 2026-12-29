@@ -1,9 +1,11 @@
 # vram-budget
 
-An experimental Rust Vulkan layer for NVIDIA display GPUs on Linux. When the next
-allocation would leave little room for the desktop, the layer can put eligible
-new resources in GPU-accessible system RAM. It aims to keep the desktop able to
-present frames when you switch windows.
+An experimental Rust Vulkan layer for NVIDIA display GPUs on Linux. It tells
+graphics clients a lower memory budget than the driver offers, so a client
+that sizes its pools from the budget stops before the desktop runs short.
+When the next allocation would still leave little room, the layer can put
+eligible new resources in GPU-accessible system RAM. It aims to keep the
+desktop able to present frames when you switch windows.
 
 A useful symptom is a frozen image with continuing audio and render activity,
 together with `Failed to allocate NVKMS memory for GEM object` in the kernel log.
@@ -12,9 +14,12 @@ alone has many possible causes.
 
 **Scope.** Installation affects newly started Vulkan clients in the current
 user's Wayland sessions, including compatible Proton titles. The layer changes
-the memory types exposed to some clients. It is experimental and can reduce
-performance. Check a game's policy on third-party layers before use. Start with
+the memory types and the local budget exposed to some clients. It is
+experimental and can reduce performance or texture detail. Check a game's policy on third-party layers before use. Start with
 one workaround at a time.
+
+See the [test results](docs/results.md) for what has been measured, on which
+setup, and what has not.
 
 ## Try it
 
@@ -59,9 +64,11 @@ DISABLE_VRAM_BUDGET=1 cargo run --locked --release --example check -- --expect-i
 ```
 
 The first check expects a graphics instance to see exactly one additional
-device-local choice on at least one GPU. The second expects the graphics and
-compute layouts to match. Both compare legacy, core and KHR memory queries and
-verify heap sizes. The check creates no logical device and makes no GPU memory
+device-local choice on at least one GPU, and a local budget lower than the
+driver's by the reserve. The second expects the graphics and compute layouts
+and budgets to match. Both compare legacy, core and KHR memory queries and
+verify heap sizes. Budgets are compared with 128 MiB of tolerance, because
+other programs allocate between the two readings. The check creates no logical device and makes no GPU memory
 allocations of its own. An active layout alone cannot prove that a game used it.
 Live budgets can change between calls. The host allowance line estimates how
 much room this process has for voluntary use of system RAM before Vulkan
@@ -80,11 +87,17 @@ An attached monitor can have a disabled connector while asleep. The layer caches
 the display decision per physical device for the life of the Vulkan instance.
 Wake the display, then start a fresh client after a display routing change.
 
-### Bypass or remove
+### Bypass, compare or remove
 
 For one launch on Steam, set Launch Options to `DISABLE_VRAM_BUDGET=1 %command%`.
 Remove the option to restore normal loading. A clean uninstall removes both
 architectures for future processes.
+
+`VRAM_BUDGET_RESERVE_MIB` changes how much less than the driver's budget a
+client is told, in whole MiB. `0` reports the driver's budget unchanged and
+leaves only the placement policy, which is the behavior before v0.3.0. Without
+the variable the reserve is twice the margin below. The variable is read when
+a client creates its Vulkan instance.
 
 ```sh
 ./install.sh --uninstall
@@ -94,21 +107,26 @@ architectures for future processes.
 
 1. Check for a graphics instance, a discrete NVIDIA GPU driving an enabled DRM
    connector and a compatible pair of device and system memory types.
-2. Offer a second way to allocate device-local memory. A resource can use this
+2. Report a local budget that is twice the margin below the driver's figure.
+   An engine that streams textures to fit its budget then keeps that much
+   free by itself, in VRAM, and the steps below become the exception. Heap
+   sizes and usage stay as the driver reports them.
+3. Offer a second way to allocate device-local memory. A resource can use this
    choice only if its Vulkan memory requirements permit both physical types.
    A strict resource in a pool rules out the flexible choice for that pool.
-3. When a client selects that choice, check its enabled features, allocation
-   size, priority, flags and live budgets. Include outstanding local requests
+4. When a client selects that choice, check its enabled features, allocation
+   size, priority, flags and the driver's live budgets. Include outstanding local requests
    on the same device. If the next request crosses the margin and RAM has
    room, try system memory first. Otherwise try native memory first.
-4. If a qualifying native request unexpectedly runs out of device memory,
+5. If a qualifying native request unexpectedly runs out of device memory,
    allow one retry in system memory. Both paths check physical RAM, visible
    cgroup limits and memory stalls before using the system heap. When these
    checks block a transfer, the driver handles the original request.
 
 The target margin is one sixteenth of the local heap, capped at 1 GiB. It
 triggers a placement decision. It cannot reserve physical VRAM or move earlier
-allocations. Access over PCIe can cost frame time. Resources restricted to
+allocations. The reported budget is advice. A client can ignore it, and the
+memory it gives up lowers texture detail instead of frame rate. Access over PCIe can cost frame time. Resources restricted to
 VRAM, other processes and concurrent requests can still exhaust the GPU.
 If both RAM and VRAM are tight, a request can fail and the process can
 stall or exit. The layer does not manage the kernel's OOM policy.

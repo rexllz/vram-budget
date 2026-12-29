@@ -26,6 +26,7 @@ struct Instance {
     memory: Option<MemoryQuery>,
     memory_khr: Option<MemoryQuery>,
     properties: Option<PropertiesQuery>,
+    reserve: spill::Reserve,
     devices: Mutex<BTreeMap<u64, bool>>,
 }
 
@@ -140,6 +141,7 @@ unsafe extern "system" fn create(
             memory: None,
             memory_khr: None,
             properties: None,
+            reserve: spill::Reserve::parse(std::env::var(spill::Reserve::VARIABLE).ok().as_deref()),
             devices: Mutex::new(BTreeMap::new()),
         };
         if graphics(&*info) {
@@ -246,8 +248,9 @@ unsafe fn query(
     out: *mut vk::PhysicalDeviceMemoryProperties2<'_>,
     function: impl Fn(&Instance) -> Option<MemoryQuery>,
 ) {
-    // SAFETY: p belongs to the calling instance. Preserve every pNext output
-    // including real heap budgets and usage.
+    // SAFETY: p belongs to the calling instance. Preserve every pNext output.
+    // On a display GPU with the extra choice, only the local budget changes.
+    // Devices read the driver's own budget through the next layer instead.
     unsafe {
         let Some(next) = instance_for(loader::key(p)) else {
             return;
@@ -256,6 +259,11 @@ unsafe fn query(
         call(p, out);
         if !next.display(p) {
             return;
+        }
+        if let Some(heaps) = spill::Heaps::new(&(*out).memory_properties)
+            && let Some(budget) = spill::budget_in((*out).p_next)
+        {
+            heaps.report(&mut *budget, next.reserve);
         }
         spill::Heaps::expose(&mut (*out).memory_properties);
     }

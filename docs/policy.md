@@ -39,8 +39,41 @@ On a qualifying NVIDIA discrete GPU the layer looks for two physical types.
 If either is absent or the driver already uses all 32 type slots, the
 original layout passes through. Otherwise the layer inserts a flexible
 choice immediately before the original local type. It shifts later indices
-and translates them back when allocating. The layer forwards heap sizes,
-budget and usage values unchanged.
+and translates them back when allocating. The layer forwards heap sizes
+and usage values unchanged. It lowers one figure, the local heap's budget.
+
+## The budget a client is told
+
+Placement acts late. By the time a request crosses the margin, a client
+that fills its budget has already taken the room, and every later eligible
+request goes to system RAM for as long as it stays there. Engines that
+stream textures size their pools from the budget and trim them when it
+drops. So the layer answers `VkPhysicalDeviceMemoryBudgetPropertiesEXT`
+with less than the driver offers on the local heap.
+
+| Reserve | Budget a graphics client sees on the local heap |
+| --- | --- |
+| Default | Driver's budget minus twice the margin |
+| `VRAM_BUDGET_RESERVE_MIB=n` | Driver's budget minus `n` MiB |
+| `VRAM_BUDGET_RESERVE_MIB=0` | Driver's budget, as before v0.3.0 |
+| Any reserve above half of the budget | Half of the driver's budget |
+
+With twice the margin, a client that uses its whole reported budget is
+still one full margin away from the first changed placement. For a 12 GiB
+heap that holds back about 1.5 GiB. The value is read once, when the
+client creates its instance. Text that is not a whole number is ignored.
+
+This is advice, and it has a price. A client can ignore the budget, take
+its size from the heap instead or allocate past it during loading. Then the
+placement rules below still apply. A client that obeys keeps less in VRAM
+than it could, which shows as lower texture detail. The layer's own
+placement decisions keep reading the driver's budget through the next
+layer, so the two mechanisms do not compound. Compute-only instances and
+GPUs without the extra choice see the driver's budget.
+
+One earlier trial lowered the budget without the placement path and still
+ended with a frozen picture at 2 MiB free. Neither mechanism replaces the
+other.
 
 A Vulkan resource's [memory type mask](https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryRequirements.html)
 states which types can back it. The extra bit appears only where both
@@ -73,7 +106,8 @@ flags, device masks and unrecognized allocation structures take the native
 path. Dedicated allocations are allowed when their other checks pass.
 
 The layer reads the driver's
-[current per-process budget and usage](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html).
+[current per-process budget and usage](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html),
+not the lower figure it reports to the client.
 A budget can change between calls. It is distinct from the physical free bytes
 reported by system monitoring tools.
 
@@ -165,7 +199,9 @@ unrecognized error returns immediately. There are at most two attempts.
    generation setting and background applications. Record the driver, loader
    and translation layer versions.
 2. Run once with `DISABLE_VRAM_BUDGET=1`, then start a fresh process with the
-   variable removed. Verify loader discovery in both runs. Keep sampling
+   variable removed. To separate the two mechanisms, add a run with
+   `VRAM_BUDGET_RESERVE_MIB=0`, which keeps placement and reports the
+   driver's budget. Note the budget and usage the engine itself logs. Verify loader discovery in both runs. Keep sampling
    interval and window switching points the same. Alternate the order for
    repeated runs.
 3. Alternate between the game, an occupied workspace and an empty workspace.
@@ -187,9 +223,9 @@ benchmark.
 | --- | --- |
 | [VRAM-Fallback-Layer](https://github.com/jartificer/VRAM-Fallback-Layer/blob/5e2e5edd3a479034166294d217834ba68d93e769/src/vram_fallback.cpp#L374-L418) | Combines a headroom check with a retry on device-memory exhaustion. Here the extra type makes compatibility explicit for whole pools and the retry also requires available RAM. |
 | [nvram-spillover-layer](https://github.com/1LittleDrag0n/nvram-spillover-layer/blob/5a127ef7387378d07cd487c1af2d16b2b415f14c/src/spillover.c#L1296-L1322) | Checks available RAM before retrying in system memory. Here proportional reserves, cgroup limits and pressure signals also constrain that decision. |
-| [vram-budget-layer](https://github.com/nmyers217/vram-budget-layer/blob/fd9113395520d379e24d25ce8d7541146170ff6d/c/vram_budget_layer.c) | Scales the visible budget and can remove some dedicated-allocation requests. Here reported budgets and dedicated allocation chains pass through unchanged. |
+| [vram-budget-layer](https://github.com/nmyers217/vram-budget-layer/blob/fd9113395520d379e24d25ce8d7541146170ff6d/c/vram_budget_layer.c) | Scales the visible budget and can remove some dedicated-allocation requests. Here the local budget drops by a reserve tied to the placement margin, and dedicated allocation chains pass through unchanged. |
 | [DXVK configuration](https://github.com/doitsujin/dxvk/blob/master/dxvk.conf#L144-L152) | `dxgi.maxDeviceMemory` overrides the amount reported to DXGI clients. Clients can ignore the hint. |
 
-The focus here is preserving the display path using explicit per-resource
-compatibility, client-selected priority and an automatic margin on the GPU
-driving the screen.
+The focus here is preserving the display path using a lower reported
+budget, explicit per-resource compatibility, client-selected priority and an
+automatic margin on the GPU driving the screen.

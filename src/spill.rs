@@ -13,6 +13,30 @@ pub struct Heaps {
     margin: u64,
 }
 
+/// How much less than the driver's budget a graphics client is told it has
+/// on the display GPU. A client that sizes its pools from the budget then
+/// stops short of the margin instead of having later requests moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reserve {
+    /// Twice the margin. A client that fills its reported budget is still a
+    /// full margin away from the point where placement starts to change.
+    Automatic,
+    Bytes(u64),
+}
+
+impl Reserve {
+    /// The override is a whole number of MiB. Zero reports the driver's
+    /// budget unchanged. Anything else that is not a number is ignored.
+    pub const VARIABLE: &str = "VRAM_BUDGET_RESERVE_MIB";
+
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mib) => Self::Bytes(mib.saturating_mul(1 << 20)),
+            None => Self::Automatic,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     NativeOnly,
@@ -124,6 +148,27 @@ impl Heaps {
         self.local_types & 1u32.checked_shl(self.native(index)).unwrap_or(0) != 0
     }
 
+    pub fn local_heap(self) -> usize {
+        self.local_heap
+    }
+
+    // An override larger than the budget must not tell a client that it has
+    // nothing. Half of the driver's figure is the least a client ever sees.
+    pub fn offered(self, native: u64, reserve: Reserve) -> u64 {
+        let held_back = match reserve {
+            Reserve::Automatic => self.margin * 2,
+            Reserve::Bytes(bytes) => bytes,
+        };
+        native.saturating_sub(held_back).max(native / 2)
+    }
+
+    /// Lower only the local heap's budget. Heap sizes, usage and the other
+    /// heaps keep the driver's values, and so does this layer's own reading.
+    pub fn report(self, b: &mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>, reserve: Reserve) {
+        let budget = &mut b.heap_budget[self.local_heap()];
+        *budget = self.offered(*budget, reserve);
+    }
+
     pub fn placement(
         self,
         b: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
@@ -145,6 +190,24 @@ impl Heaps {
             Placement::NativeFirst(self.system)
         }
     }
+}
+
+/// Find the budget output in a memory properties query, if the client asked for it.
+/// The caller must supply the valid pNext chain of that query's output structure.
+pub unsafe fn budget_in(
+    mut node: *mut std::ffi::c_void,
+) -> Option<*mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>> {
+    // SAFETY: For valid Vulkan outputs the sType tag specifies each structure's layout.
+    unsafe {
+        while !node.is_null() {
+            let base = node.cast::<vk::BaseOutStructure<'_>>();
+            if (*base).s_type == vk::StructureType::PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT {
+                return Some(node.cast());
+            }
+            node = (*base).p_next.cast();
+        }
+    }
+    None
 }
 
 /// Only known, private, normal- or low-priority allocation chains are candidates.
@@ -314,6 +377,86 @@ mod tests {
             b.heap_usage[0] = b.heap_budget[0] - margin * MIB * 2 - incoming - 1;
             assert_eq!(h.placement(&b, incoming + 1, 0), NativeOnly);
             b.heap_usage[0] = 0;
+        }
+    }
+
+    #[test]
+    fn a_client_is_told_less_than_the_driver_offers_on_the_local_heap_only() {
+        let h = Heaps::new(&layout()).unwrap();
+        assert_eq!(h.local_heap(), 1);
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        b.heap_budget[0] = 20 << 30;
+        b.heap_budget[1] = 6 << 30;
+        b.heap_usage[1] = 5 << 30;
+        let native = b;
+        // An 8 GiB heap has a 512 MiB margin, so 1 GiB is held back.
+        h.report(&mut b, Reserve::Automatic);
+        assert_eq!(b.heap_budget[1], 5 << 30);
+        assert_eq!(b.heap_budget[0], native.heap_budget[0]);
+        assert_eq!(b.heap_usage, native.heap_usage);
+        b = native;
+        h.report(&mut b, Reserve::Bytes(0));
+        assert_eq!(b.heap_budget, native.heap_budget);
+        h.report(&mut b, Reserve::Bytes(300 * MIB));
+        assert_eq!(b.heap_budget[1], (6 << 30) - 300 * MIB);
+        b = native;
+        h.report(&mut b, Reserve::Bytes(u64::MAX));
+        assert_eq!(b.heap_budget[1], 3 << 30);
+        b.heap_budget[1] = 0;
+        h.report(&mut b, Reserve::Automatic);
+        assert_eq!(b.heap_budget[1], 0);
+    }
+
+    #[test]
+    fn a_client_at_its_reported_limit_is_a_full_margin_from_a_changed_placement() {
+        let mut m = layout();
+        for size in [4u64, 8, 12, 16, 32] {
+            m.memory_heaps[1].size = size << 30;
+            let h = Heaps::new(&m).unwrap();
+            let margin = (m.memory_heaps[1].size / 16).min(1 << 30);
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            b.heap_budget[0] = 64 << 30;
+            b.heap_budget[1] = m.memory_heaps[1].size * 3 / 4;
+            b.heap_usage[1] = h.offered(b.heap_budget[1], Reserve::Automatic);
+            assert_eq!(b.heap_budget[1] - b.heap_usage[1], margin * 2);
+            assert_eq!(h.placement(&b, margin, 0), NativeFirst(0));
+            assert_eq!(h.placement(&b, margin + 1, 0), SystemFirst(0));
+        }
+    }
+
+    #[test]
+    fn the_override_is_whole_mib_and_anything_else_keeps_the_default() {
+        assert_eq!(Reserve::parse(None), Reserve::Automatic);
+        assert_eq!(Reserve::parse(Some("0")), Reserve::Bytes(0));
+        assert_eq!(Reserve::parse(Some(" 1536\n")), Reserve::Bytes(1536 * MIB));
+        for junk in ["", "-1", "1.5", "1G", "native"] {
+            assert_eq!(Reserve::parse(Some(junk)), Reserve::Automatic);
+        }
+        assert_eq!(
+            Reserve::parse(Some(&u64::MAX.to_string())),
+            Reserve::Bytes(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn find_the_budget_output_anywhere_in_the_query_chain() {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut other = vk::PhysicalDeviceMemoryBudgetPropertiesEXT {
+            s_type: vk::StructureType::from_raw(i32::MAX),
+            ..Default::default()
+        };
+        let expected: *mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_> = &mut budget;
+        // SAFETY: Each chain is built from live structures that start with sType and pNext.
+        unsafe {
+            assert!(budget_in(std::ptr::null_mut()).is_none());
+            let mut plain = vk::PhysicalDeviceMemoryProperties2::default();
+            assert!(budget_in(plain.p_next).is_none());
+            plain = plain.push_next(&mut other);
+            assert!(budget_in(plain.p_next).is_none());
+            let query = vk::PhysicalDeviceMemoryProperties2::default()
+                .push_next(&mut budget)
+                .push_next(&mut other);
+            assert_eq!(budget_in(query.p_next).map(|b| b.cast()), Some(expected));
         }
     }
 
