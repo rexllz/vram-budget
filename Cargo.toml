@@ -1,0 +1,22 @@
+[package]
+name = "vram-budget"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A Linux Vulkan layer that leaves room for display buffers under memory pressure"
+repository = "https://github.com/rexllz/vram-budget"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Types only. The Vulkan loader supplies the next layer's function pointers.
+ash = { version = "0.38", default-features = false }
+
+[dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["linked"] }
+
+[profile.release]
+strip = true
+lto = true
