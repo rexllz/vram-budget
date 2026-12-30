@@ -1,32 +1,43 @@
 # vram-budget
 
-An experimental Rust Vulkan layer for NVIDIA display GPUs on Linux. It tells
-graphics clients a lower memory budget than the driver offers, so a client
-that sizes its pools from the budget stops before the desktop runs short.
-When the next allocation would still leave little room, the layer can put
-eligible new resources in GPU-accessible system RAM. It aims to keep the
-desktop able to present frames when you switch windows.
+A Vulkan layer for Linux that keeps games from filling an NVIDIA GPU's
+memory to the last byte, so the desktop can still show their window.
 
-A useful symptom is a frozen image with continuing audio and render activity,
-together with `Failed to allocate NVKMS memory for GEM object` in the kernel log.
-Check the timing against the application and compositor logs. A frozen image
-alone has many possible causes.
+On Linux the NVIDIA driver cannot always fall back to system memory for the
+buffers a window is shown from. When a game has taken all the graphics
+memory and you switch to another window and back, the game's picture can
+freeze for good while its sound and input go on. The kernel log then says
+`Failed to allocate NVKMS memory for GEM object`.
 
-**Scope.** Installation affects newly started Vulkan clients in the current
-user's Wayland sessions, including compatible Proton titles. The layer changes
-the memory types and the local budget exposed to some clients. It is
-experimental and can reduce performance or texture detail. Check a game's policy on third-party layers before use. Start with
-one workaround at a time.
+vram-budget does two things for every Vulkan program, with no list of games:
 
-See the [test results](docs/results.md) for what has been measured, on which
-setup, and what has not.
+1. It tells the program a **lower memory budget** than the driver offers. A
+   game that sizes its texture pools from the budget stops early by itself.
+   If the game still ends up above its budget by a steady amount, the layer
+   notices and lowers the budget by that amount.
+2. If the next allocation would still leave too little room, it puts
+   **eligible new resources in system RAM** that the GPU can reach.
 
-## Try it
+It is experimental. It trades texture detail and sometimes frame time for a
+picture that keeps moving. Check a game's policy on third-party layers
+before using it online. See the [test results](docs/results.md) for what has
+been measured and what has not.
 
-Use a regular desktop account on x86-64 GNU/Linux. Building needs Rust 1.88 or
-newer, Cargo, a system linker, Bash, GNU coreutils and jq. The layer uses
-[ash](https://github.com/ash-rs/ash) for Vulkan types. The optional check program
-also needs a linkable `libvulkan.so` for each architecture you test.
+## Is this your problem?
+
+- A discrete NVIDIA GPU drives your monitor, in a Wayland session.
+- A game's picture freezes after loading or after switching windows, with
+  sound continuing.
+- `journalctl -k -g 'Failed to allocate NVKMS memory'` shows entries at that
+  time, and `nvidia-smi` shows almost no free memory.
+
+A frozen picture alone has many other causes. Without the kernel message
+this layer is unlikely to help.
+
+## Install
+
+You need x86-64 GNU/Linux, Rust 1.88 or newer with Cargo, a C linker, Bash,
+GNU coreutils and jq.
 
 ```sh
 git clone https://github.com/rexllz/vram-budget.git
@@ -34,27 +45,34 @@ cd vram-budget
 ./install.sh
 ```
 
-For both x86-64 and i686, install the distribution's multilib C toolchain and
-32-bit Vulkan loader and driver. With rustup, run the following from the checkout.
+That is all. The layer is loaded by every Vulkan program you start from now
+on, including games that run through Proton. There is no daemon, kernel
+module, launch wrapper or game file change, and it survives reboots.
+
+For 32-bit games too, install your distribution's multilib C toolchain and
+32-bit Vulkan loader and driver, then:
 
 ```sh
 rustup target add i686-unknown-linux-gnu
 ./install.sh --with-32
 ```
 
-The default command updates only the 64-bit copy. Use `--with-32` again to
-update both. The installer builds and verifies the architectures of all requested
-libraries before publishing any files. It replaces each library by rename, then
-publishes its manifest. Running clients keep their existing mappings.
+The plain command updates only the 64-bit copy; use `--with-32` again to
+update both. The installer builds and verifies every requested library
+before it replaces anything, and running programs keep the copy they have.
+The files go to `$XDG_DATA_HOME/vulkan/implicit_layer.d`, normally
+`~/.local/share/vulkan/implicit_layer.d`, where the
+[Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md#linux-layer-discovery)
+looks for them. A sandbox needs access to those files and to the DRM entries
+in sysfs.
 
-The [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md#linux-layer-discovery)
-discovers the manifests in `$XDG_DATA_HOME/vulkan/implicit_layer.d`, normally
-`~/.local/share/vulkan/implicit_layer.d`. They survive logout and reboot. Start
-a fresh application with the display active. No daemon, kernel module, game
-file change, launch wrapper or startup script is needed. Sandboxes need access
-to the layer files and DRM sysfs entries.
+To remove it for programs started afterwards:
 
-### Check the installation
+```sh
+./install.sh --uninstall
+```
+
+## Check that it is active
 
 Keep a display driven by the NVIDIA GPU awake. Run these commands from the checkout.
 
@@ -87,21 +105,24 @@ An attached monitor can have a disabled connector while asleep. The layer caches
 the display decision per physical device for the life of the Vulkan instance.
 Wake the display, then start a fresh client after a display routing change.
 
-### Bypass, compare or remove
+## Settings
 
-For one launch on Steam, set Launch Options to `DISABLE_VRAM_BUDGET=1 %command%`.
-Remove the option to restore normal loading. A clean uninstall removes both
-architectures for future processes.
+None are needed. These environment variables change one launch; on Steam put
+them in a game's Launch Options before `%command%`.
 
-`VRAM_BUDGET_RESERVE_MIB` changes how much less than the driver's budget a
-client is told, in whole MiB. `0` reports the driver's budget unchanged and
-leaves only the placement policy, which is the behavior before v0.3.0. Without
-the variable the reserve is twice the margin below. The variable is read when
-a client creates its Vulkan instance.
+| Variable | Effect |
+| --- | --- |
+| `VRAM_BUDGET_RESERVE_MIB=<n>` | Tell the program exactly `n` MiB less than the driver's budget. Without it the reserve starts at twice the margin described below, 1,528 MiB on a 12 GiB card, and grows by what the program is found to use beyond its budget |
+| `VRAM_BUDGET_RESERVE_MIB=0` | Report the driver's budget unchanged and keep only the placement in system RAM, as before v0.3.0 |
+| `DISABLE_VRAM_BUDGET=1` | Do not load the layer at all |
 
-```sh
-./install.sh --uninstall
-```
+The variables are read when a program creates its Vulkan instance.
+
+The layer cannot make a game fit. If the picture turns soft, the game is
+trading texture detail for the lower budget: choose a texture setting that
+fits the card instead of raising the budget. In the tests, the highest
+texture setting at 4K on a 12 GiB card had 2.4 GB of textures demoted, and
+one step lower had none.
 
 ## How it works
 
@@ -110,7 +131,9 @@ a client creates its Vulkan instance.
 2. Report a local budget that is twice the margin below the driver's figure.
    An engine that streams textures to fit its budget then keeps that much
    free by itself, in VRAM, and the steps below become the exception. Heap
-   sizes and usage stay as the driver reports them.
+   sizes and usage stay as the driver reports them. Where a client's usage
+   stays above that budget for 30 seconds, the smallest excess of that time
+   is taken off the budget as well, up to a quarter of the heap.
 3. Offer a second way to allocate device-local memory. A resource can use this
    choice only if its Vulkan memory requirements permit both physical types.
    A strict resource in a pool rules out the flexible choice for that pool.
@@ -148,3 +171,7 @@ The last command installs, upgrades and removes the layer in a disposable XDG
 directory. Set `TEST_MULTILIB=1` to exercise both architectures. Run
 `cargo test --locked --all-targets --target i686-unknown-linux-gnu` to test the
 32-bit build with a linkable 32-bit Vulkan loader.
+
+## License
+
+[MIT](LICENSE)

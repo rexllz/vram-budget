@@ -53,7 +53,7 @@ with less than the driver offers on the local heap.
 
 | Reserve | Budget a graphics client sees on the local heap |
 | --- | --- |
-| Default | Driver's budget minus twice the margin |
+| Default | Driver's budget minus twice the margin, minus what the client was found to use beyond its budget |
 | `VRAM_BUDGET_RESERVE_MIB=n` | Driver's budget minus `n` MiB |
 | `VRAM_BUDGET_RESERVE_MIB=0` | Driver's budget, as before v0.3.0 |
 | Any reserve above half of the budget | Half of the driver's budget |
@@ -74,6 +74,34 @@ GPUs without the extra choice see the driver's budget.
 One earlier trial lowered the budget without the placement path and still
 ended with a frozen picture at 2 MiB free. Neither mechanism replaces the
 other.
+
+### A client that overshoots
+
+An engine can size its pools from the budget and still sit above it, because
+its own accounting misses part of what the process allocates: the translation
+layer's overhead, frame generation, upscaler history.
+
+So with the default reserve the layer compares, on every budget query, the
+client's local usage with the budget the default reserve aims for.
+
+| Step | Rule |
+| --- | --- |
+| Reading | `excess = usage − (driver's budget − 2 × margin)`, zero when below |
+| Settling period | 30 seconds, counted from the first reading after the last change |
+| What counts | The smallest excess of the period. A peak while loading, or the moments before the engine has trimmed, do not |
+| Deadband | An excess under 64 MiB changes nothing |
+| Change | The reported budget drops by that excess, once per period |
+| Bounds | The learned part is at most a quarter of the heap, and the client never sees less than half of the driver's budget |
+| Lifetime | The learned part never shrinks while the client runs. A new process starts from the default |
+
+A client that then trims by the same amount ends up at the default target and
+nothing more is added. A client that ignores the budget reaches the bounds and
+stays there, which costs it nothing. Not shrinking is deliberate: a budget that
+moves both ways makes a streaming engine load and drop textures in turns.
+
+The rule works from budget queries alone. A client that asks once at startup
+is never adjusted. `VRAM_BUDGET_RESERVE_MIB` turns it off: a reserve given by
+the user is applied exactly.
 
 A Vulkan resource's [memory type mask](https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryRequirements.html)
 states which types can back it. The extra bit appears only where both

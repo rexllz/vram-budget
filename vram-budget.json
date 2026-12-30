@@ -7,7 +7,7 @@
     "library_path": "./libvram_budget.so",
     "library_arch": "64",
     "api_version": "1.4.0",
-    "implementation_version": "3",
+    "implementation_version": "4",
     "enable_environment": { "XDG_SESSION_TYPE": "wayland" },
     "disable_environment": { "DISABLE_VRAM_BUDGET": "1" }
   }

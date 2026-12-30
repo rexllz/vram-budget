@@ -8,8 +8,8 @@ Start with the [installation](../README.md#install) and the
 switches with v0.2.0. No controlled performance comparison has been made.
 
 v0.3.0 also reports a lower local budget to graphics clients, see
-[the budget a client is told](policy.md#the-budget-a-client-is-told). Every
-test below ran with v0.2.0 or earlier, so none of them covers it.
+[the budget a client is told](policy.md#the-budget-a-client-is-told). It has
+two short game sessions behind it, [below](#v030-lower-reported-budget).
 
 ## The failure
 
@@ -63,6 +63,29 @@ with a median of 38, a smallest budget-minus-usage of 247 MB, a peak of
 textures. No NVKMS allocation failure, Xid, flip timeout or kernel OOM kill
 was logged. Minute samples cannot establish frame pacing or the performance
 cost of the layer.
+
+## v0.3.0: lower reported budget
+
+Same game and GPU. In these two sessions the desktop was drawn by a second
+GPU, so the game had the card almost to itself; with the desktop on the same
+card the budget is smaller. The driver's budget was about 11.0 GB and the
+game was told about 9.46 GB.
+
+| Settings | Engine's usage | Process on the card | Lowest free | Demoted textures | Frame rate |
+| --- | --- | --- | --- | --- | --- |
+| Highest textures, 4 minutes of play | 9.86–10.05 GB, above what it was told | up to 11,014 MiB | 614 MiB | 2.4–2.5 GB | 47–54 |
+| One step lower textures and shadows, frame generation on, first minute | 8.96 GB | up to 9,778 MiB | 1,845 MiB | 0 | not settled |
+
+No NVKMS allocation failure was logged in either session.
+
+- The engine honored the lower budget only roughly, and the process held up
+  to 1.5 GiB more than it was told. The default reserve was used up, and free
+  memory fell below the margin once. A smaller reserve would not have been
+  enough for this game.
+- With the highest textures the lower budget showed as soft textures. The
+  layer turns a freeze into lost detail; a texture setting that fits removes
+  both.
+- Both sessions were short, and neither included a switch to another window.
 
 ## Checks of the layer itself
 

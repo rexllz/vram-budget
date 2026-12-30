@@ -2,6 +2,7 @@
 //! The first can use either backing store. The second always uses native VRAM.
 //! The intersection rule is what makes this safe for suballocation and aliasing.
 use ash::vk;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub struct Heaps {
@@ -22,6 +23,52 @@ pub enum Reserve {
     /// full margin away from the point where placement starts to change.
     Automatic,
     Bytes(u64),
+}
+
+/// What one client uses beyond the budget it is told, learned while it runs.
+///
+/// Some engines size their pools from the budget and still end up above it,
+/// by a steady amount: their own accounting misses part of what the process
+/// allocates. A fixed reserve is then too small for them and wasteful for a
+/// client that keeps to its budget. So the layer watches the distance between
+/// the client's usage and the budget the default reserve aims for, and lowers
+/// the reported budget by what stays above it.
+///
+/// Only the smallest excess of a whole settling period counts, so a peak
+/// during loading or the moments before an engine has trimmed its pools do
+/// not. The extra never shrinks during the life of the client, which keeps a
+/// streaming engine from loading and dropping textures in turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    extra: u64,
+    window: Option<(Instant, u64)>,
+}
+
+impl Learned {
+    /// Long enough for an engine to trim its pools after a lower budget.
+    pub const SETTLE: Duration = Duration::from_secs(30);
+    /// An excess below this is noise between two readings, not a habit.
+    pub const DEADBAND: u64 = 64 << 20;
+
+    pub fn extra(self) -> u64 {
+        self.extra
+    }
+
+    /// Take one reading of the excess over the default budget.
+    pub fn observe(&mut self, now: Instant, excess: u64, cap: u64) {
+        let (start, least) = match self.window {
+            Some((start, least)) => (start, least.min(excess)),
+            None => (now, excess),
+        };
+        if now.saturating_duration_since(start) < Self::SETTLE {
+            self.window = Some((start, least));
+            return;
+        }
+        if least >= Self::DEADBAND {
+            self.extra = self.extra.saturating_add(least).min(cap);
+        }
+        self.window = None;
+    }
 }
 
 impl Reserve {
@@ -164,9 +211,41 @@ impl Heaps {
 
     /// Lower only the local heap's budget. Heap sizes, usage and the other
     /// heaps keep the driver's values, and so does this layer's own reading.
-    pub fn report(self, b: &mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>, reserve: Reserve) {
+    ///
+    /// `extra` is what this client has been found to use beyond its reported
+    /// budget, see `Learned`. The floor of half the driver's figure holds.
+    pub fn report(
+        self,
+        b: &mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+        reserve: Reserve,
+        extra: u64,
+    ) {
         let budget = &mut b.heap_budget[self.local_heap()];
-        *budget = self.offered(*budget, reserve);
+        let native = *budget;
+        *budget = self
+            .offered(native, reserve)
+            .saturating_sub(extra)
+            .max(native / 2);
+    }
+
+    /// How far the client's local usage is above the budget it would be told
+    /// with no learned extra. Zero for a client that keeps to its budget.
+    pub fn excess(
+        self,
+        b: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+        reserve: Reserve,
+    ) -> u64 {
+        let native = b.heap_budget[self.local_heap];
+        if native == 0 {
+            return 0;
+        }
+        b.heap_usage[self.local_heap].saturating_sub(self.offered(native, reserve))
+    }
+
+    /// The most that `Learned` may add to the reserve: a quarter of the heap,
+    /// at most 4 GiB.
+    pub fn learned_cap(self) -> u64 {
+        self.margin * 4
     }
 
     pub fn placement(
@@ -390,20 +469,20 @@ mod tests {
         b.heap_usage[1] = 5 << 30;
         let native = b;
         // An 8 GiB heap has a 512 MiB margin, so 1 GiB is held back.
-        h.report(&mut b, Reserve::Automatic);
+        h.report(&mut b, Reserve::Automatic, 0);
         assert_eq!(b.heap_budget[1], 5 << 30);
         assert_eq!(b.heap_budget[0], native.heap_budget[0]);
         assert_eq!(b.heap_usage, native.heap_usage);
         b = native;
-        h.report(&mut b, Reserve::Bytes(0));
+        h.report(&mut b, Reserve::Bytes(0), 0);
         assert_eq!(b.heap_budget, native.heap_budget);
-        h.report(&mut b, Reserve::Bytes(300 * MIB));
+        h.report(&mut b, Reserve::Bytes(300 * MIB), 0);
         assert_eq!(b.heap_budget[1], (6 << 30) - 300 * MIB);
         b = native;
-        h.report(&mut b, Reserve::Bytes(u64::MAX));
+        h.report(&mut b, Reserve::Bytes(u64::MAX), 0);
         assert_eq!(b.heap_budget[1], 3 << 30);
         b.heap_budget[1] = 0;
-        h.report(&mut b, Reserve::Automatic);
+        h.report(&mut b, Reserve::Automatic, 0);
         assert_eq!(b.heap_budget[1], 0);
     }
 
@@ -422,6 +501,86 @@ mod tests {
             assert_eq!(h.placement(&b, margin, 0), NativeFirst(0));
             assert_eq!(h.placement(&b, margin + 1, 0), SystemFirst(0));
         }
+    }
+
+    /// A client that always ends up `habit` above whatever it is told.
+    fn run(h: Heaps, native: u64, habit: u64, seconds: u64, trims: bool) -> (Learned, u64) {
+        let start = Instant::now();
+        let mut learned = Learned::default();
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut told = h.offered(native, Reserve::Automatic);
+        let first = told;
+        for second in 0..=seconds {
+            b.heap_budget[1] = native;
+            b.heap_usage[1] = if trims { told } else { first } + habit;
+            let excess = h.excess(&b, Reserve::Automatic);
+            learned.observe(start + Duration::from_secs(second), excess, h.learned_cap());
+            h.report(&mut b, Reserve::Automatic, learned.extra());
+            told = b.heap_budget[1];
+        }
+        (learned, told)
+    }
+
+    #[test]
+    fn a_client_that_overshoots_by_a_steady_amount_is_told_that_much_less() {
+        let mut m = layout();
+        m.memory_heaps[1].size = 12 << 30;
+        let h = Heaps::new(&m).unwrap();
+        let native = 9 << 30;
+        let base = h.offered(native, Reserve::Automatic);
+
+        // Nothing changes before a full settling period has passed.
+        let (learned, told) = run(h, native, 1600 * MIB, Learned::SETTLE.as_secs() - 1, true);
+        assert_eq!((learned.extra(), told), (0, base));
+
+        // Then the habit is learned once, and it stays: the usage is back at
+        // the default budget, so there is nothing more to add.
+        for seconds in [30, 300, 3000] {
+            let (learned, told) = run(h, native, 1600 * MIB, seconds, true);
+            assert_eq!(
+                (learned.extra(), told),
+                (1600 * MIB, base - 1600 * MIB),
+                "{seconds} s"
+            );
+        }
+
+        // A client that keeps to its budget, or is above it by less than the
+        // deadband, keeps the default.
+        for habit in [0, Learned::DEADBAND - 1] {
+            let (learned, told) = run(h, native, habit, 300, true);
+            assert_eq!((learned.extra(), told), (0, base), "{habit}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_ignores_the_budget_stops_at_the_cap_and_the_floor() {
+        let mut m = layout();
+        m.memory_heaps[1].size = 12 << 30;
+        let h = Heaps::new(&m).unwrap();
+        assert_eq!(h.learned_cap(), 3 << 30);
+        let (learned, told) = run(h, 9 << 30, 1 << 30, 3000, false);
+        assert_eq!(learned.extra(), 3 << 30);
+        assert_eq!(told, (9u64 << 30) / 2);
+    }
+
+    #[test]
+    fn a_peak_inside_a_settling_period_is_not_a_habit() {
+        let start = Instant::now();
+        let mut learned = Learned::default();
+        let cap = 3 << 30;
+        // High while loading, back in budget before the period ends.
+        for (second, excess) in [(0, 2000 * MIB), (10, 900 * MIB), (20, 0), (30, 700 * MIB)] {
+            learned.observe(start + Duration::from_secs(second), excess, cap);
+        }
+        assert_eq!(learned.extra(), 0);
+        // The next period starts with the next reading and takes its smallest.
+        for (second, excess) in [(31, 700 * MIB), (45, 500 * MIB), (61, 800 * MIB)] {
+            learned.observe(start + Duration::from_secs(second), excess, cap);
+        }
+        assert_eq!(learned.extra(), 500 * MIB);
+        // A clock that steps back does not end a period early.
+        learned.observe(start, 4000 * MIB, cap);
+        assert_eq!(learned.extra(), 500 * MIB);
     }
 
     #[test]

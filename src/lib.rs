@@ -12,6 +12,7 @@ use std::{
     mem::transmute,
     path::Path,
     sync::{Arc, Mutex, RwLock},
+    time::Instant,
 };
 
 type MemoryQuery = vk::PFN_vkGetPhysicalDeviceMemoryProperties2;
@@ -27,6 +28,7 @@ struct Instance {
     memory_khr: Option<MemoryQuery>,
     properties: Option<PropertiesQuery>,
     reserve: spill::Reserve,
+    learned: Mutex<spill::Learned>,
     devices: Mutex<BTreeMap<u64, bool>>,
 }
 
@@ -142,6 +144,7 @@ unsafe extern "system" fn create(
             memory_khr: None,
             properties: None,
             reserve: spill::Reserve::parse(std::env::var(spill::Reserve::VARIABLE).ok().as_deref()),
+            learned: Mutex::new(spill::Learned::default()),
             devices: Mutex::new(BTreeMap::new()),
         };
         if graphics(&*info) {
@@ -263,7 +266,18 @@ unsafe fn query(
         if let Some(heaps) = spill::Heaps::new(&(*out).memory_properties)
             && let Some(budget) = spill::budget_in((*out).p_next)
         {
-            heaps.report(&mut *budget, next.reserve);
+            // With the default reserve, also hold back what this client has
+            // been found to use beyond its budget. A reserve given by the
+            // user is taken as it is.
+            let extra = match (next.reserve, next.learned.lock()) {
+                (spill::Reserve::Automatic, Ok(mut learned)) => {
+                    let excess = heaps.excess(&*budget, next.reserve);
+                    learned.observe(Instant::now(), excess, heaps.learned_cap());
+                    learned.extra()
+                }
+                _ => 0,
+            };
+            heaps.report(&mut *budget, next.reserve, extra);
         }
         spill::Heaps::expose(&mut (*out).memory_properties);
     }
