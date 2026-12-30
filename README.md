@@ -13,8 +13,8 @@ vram-budget does two things for every Vulkan program, with no list of games:
 
 1. It tells the program a **lower memory budget** than the driver offers. A
    game that sizes its texture pools from the budget stops early by itself.
-   If the game still ends up above its budget by a steady amount, the layer
-   notices and lowers the budget by that amount.
+   The budget allows for a game that holds more than it is told, and drops
+   further if the game still leaves too little free.
 2. If the next allocation would still leave too little room, it puts
    **eligible new resources in system RAM** that the GPU can reach.
 
@@ -112,7 +112,7 @@ them in a game's Launch Options before `%command%`.
 
 | Variable | Effect |
 | --- | --- |
-| `VRAM_BUDGET_RESERVE_MIB=<n>` | Tell the program exactly `n` MiB less than the driver's budget. Without it the reserve starts at twice the margin described below, 1,528 MiB on a 12 GiB card, and grows by what the program is found to use beyond its budget |
+| `VRAM_BUDGET_RESERVE_MIB=<n>` | Tell the program exactly `n` MiB less than the driver's budget. Without it the reserve is four times the margin described below, 3,056 MiB on a 12 GiB card, and grows when the program still leaves too little free |
 | `VRAM_BUDGET_RESERVE_MIB=0` | Report the driver's budget unchanged and keep only the placement in system RAM, as before v0.3.0 |
 | `DISABLE_VRAM_BUDGET=1` | Do not load the layer at all |
 
@@ -128,12 +128,12 @@ one step lower had none.
 
 1. Check for a graphics instance, a discrete NVIDIA GPU driving an enabled DRM
    connector and a compatible pair of device and system memory types.
-2. Report a local budget that is twice the margin below the driver's figure.
-   An engine that streams textures to fit its budget then keeps that much
-   free by itself, in VRAM, and the steps below become the exception. Heap
-   sizes and usage stay as the driver reports them. Where a client's usage
-   stays above that budget for 30 seconds, the smallest excess of that time
-   is taken off the budget as well, up to a quarter of the heap.
+2. Report a local budget that is four times the margin below the driver's
+   figure: twice to stay free, and twice because engines hold more than the
+   budget they size their pools from. Heap sizes and usage stay as the
+   driver reports them. Where a client still leaves less than twice the
+   margin free for 30 seconds, the smallest shortfall of that time is taken
+   off the budget as well, up to an eighth of the heap.
 3. Offer a second way to allocate device-local memory. A resource can use this
    choice only if its Vulkan memory requirements permit both physical types.
    A strict resource in a pool rules out the flexible choice for that pool.

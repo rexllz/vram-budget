@@ -10,6 +10,8 @@ switches with v0.2.0. No controlled performance comparison has been made.
 v0.3.0 also reports a lower local budget to graphics clients, see
 [the budget a client is told](policy.md#the-budget-a-client-is-told). It has
 two short game sessions behind it, [below](#v030-lower-reported-budget).
+The larger default reserve and the learned part of later versions have no
+measurements here yet.
 
 ## The failure
 

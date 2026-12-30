@@ -53,14 +53,14 @@ with less than the driver offers on the local heap.
 
 | Reserve | Budget a graphics client sees on the local heap |
 | --- | --- |
-| Default | Driver's budget minus twice the margin, minus what the client was found to use beyond its budget |
+| Default | Driver's budget minus four times the margin, minus what the client was found to need beyond that |
 | `VRAM_BUDGET_RESERVE_MIB=n` | Driver's budget minus `n` MiB |
 | `VRAM_BUDGET_RESERVE_MIB=0` | Driver's budget, as before v0.3.0 |
 | Any reserve above half of the budget | Half of the driver's budget |
 
-With twice the margin, a client that uses its whole reported budget is
-still one full margin away from the first changed placement. For a 12 GiB
-heap that holds back about 1.5 GiB. The value is read once, when the
+With four times the margin, a client that holds twice the margin more than
+its reported budget is still one full margin away from the first changed
+placement. For a 12 GiB heap that holds back about 3 GiB. The value is read once, when the
 client creates its instance. Text that is not a whole number is ignored.
 
 This is advice, and it has a price. A client can ignore the budget, take
@@ -81,23 +81,32 @@ An engine can size its pools from the budget and still sit above it, because
 its own accounting misses part of what the process allocates: the translation
 layer's overhead, frame generation, upscaler history.
 
-So with the default reserve the layer compares, on every budget query, the
-client's local usage with the budget the default reserve aims for.
+So the default reserve is four times the margin from the first query: twice
+to stay free, the target, and twice as an allowance for the overshoot. The
+allowance is there from the start because an engine holds the most right
+after loading.
+
+On top of that the layer compares, on every budget query, the client's local
+usage with the target.
 
 | Step | Rule |
 | --- | --- |
-| Reading | `excess = usage − (driver's budget − 2 × margin)`, zero when below |
+| Reading | `excess = usage − (driver's budget − 2 × margin)`, zero when below. A client inside the allowance reads zero |
 | Settling period | 30 seconds, counted from the first reading after the last change |
 | What counts | The smallest excess of the period. A peak while loading, or the moments before the engine has trimmed, do not |
 | Deadband | An excess under 64 MiB changes nothing |
 | Change | The reported budget drops by that excess, once per period |
-| Bounds | The learned part is at most a quarter of the heap, and the client never sees less than half of the driver's budget |
+| Bounds | The learned part is at most an eighth of the heap, and the client never sees less than half of the driver's budget |
 | Lifetime | The learned part never shrinks while the client runs. A new process starts from the default |
 
-A client that then trims by the same amount ends up at the default target and
+A client that then trims by the same amount ends up at the target and
 nothing more is added. A client that ignores the budget reaches the bounds and
 stays there, which costs it nothing. Not shrinking is deliberate: a budget that
 moves both ways makes a streaming engine load and drop textures in turns.
+
+Some engines have a floor that a lower budget does not move: at a given
+resolution and quality they hold the same amount whatever they are told.
+The budget cannot make room for them. Lower the program's own settings.
 
 The rule works from budget queries alone. A client that asks once at startup
 is never adjusted. `VRAM_BUDGET_RESERVE_MIB` turns it off: a reserve given by

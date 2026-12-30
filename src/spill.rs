@@ -19,8 +19,11 @@ pub struct Heaps {
 /// stops short of the margin instead of having later requests moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reserve {
-    /// Twice the margin. A client that fills its reported budget is still a
-    /// full margin away from the point where placement starts to change.
+    /// Four times the margin: twice to stay free, so that a client at the
+    /// target is still a full margin away from the point where placement
+    /// starts to change, and twice for what a client holds beyond the budget
+    /// it is told. The second part is there from the first query, because
+    /// the time an engine spends loading is when it overshoots the most.
     Automatic,
     Bytes(u64),
 }
@@ -54,7 +57,7 @@ impl Learned {
         self.extra
     }
 
-    /// Take one reading of the excess over the default budget.
+    /// Take one reading of the excess over the target.
     pub fn observe(&mut self, now: Instant, excess: u64, cap: u64) {
         let (start, least) = match self.window {
             Some((start, least)) => (start, least.min(excess)),
@@ -203,7 +206,7 @@ impl Heaps {
     // nothing. Half of the driver's figure is the least a client ever sees.
     pub fn offered(self, native: u64, reserve: Reserve) -> u64 {
         let held_back = match reserve {
-            Reserve::Automatic => self.margin * 2,
+            Reserve::Automatic => self.margin * 4,
             Reserve::Bytes(bytes) => bytes,
         };
         native.saturating_sub(held_back).max(native / 2)
@@ -228,8 +231,9 @@ impl Heaps {
             .max(native / 2);
     }
 
-    /// How far the client's local usage is above the budget it would be told
-    /// with no learned extra. Zero for a client that keeps to its budget.
+    /// How far the client's local usage is above the target, which leaves
+    /// twice the margin of the driver's budget free. Zero for a client that
+    /// overshoots its reported budget by no more than the default allows for.
     pub fn excess(
         self,
         b: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
@@ -239,13 +243,14 @@ impl Heaps {
         if native == 0 {
             return 0;
         }
-        b.heap_usage[self.local_heap].saturating_sub(self.offered(native, reserve))
+        let _ = reserve;
+        b.heap_usage[self.local_heap].saturating_sub(native.saturating_sub(self.margin * 2))
     }
 
-    /// The most that `Learned` may add to the reserve: a quarter of the heap,
-    /// at most 4 GiB.
+    /// The most that `Learned` may add to the reserve: an eighth of the heap,
+    /// at most 2 GiB.
     pub fn learned_cap(self) -> u64 {
-        self.margin * 4
+        self.margin * 2
     }
 
     pub fn placement(
@@ -468,9 +473,9 @@ mod tests {
         b.heap_budget[1] = 6 << 30;
         b.heap_usage[1] = 5 << 30;
         let native = b;
-        // An 8 GiB heap has a 512 MiB margin, so 1 GiB is held back.
+        // An 8 GiB heap has a 512 MiB margin, so 2 GiB is held back.
         h.report(&mut b, Reserve::Automatic, 0);
-        assert_eq!(b.heap_budget[1], 5 << 30);
+        assert_eq!(b.heap_budget[1], 4 << 30);
         assert_eq!(b.heap_budget[0], native.heap_budget[0]);
         assert_eq!(b.heap_usage, native.heap_usage);
         b = native;
@@ -487,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_at_its_reported_limit_is_a_full_margin_from_a_changed_placement() {
+    fn a_client_at_the_target_is_a_full_margin_from_a_changed_placement() {
         let mut m = layout();
         for size in [4u64, 8, 12, 16, 32] {
             m.memory_heaps[1].size = size << 30;
@@ -496,8 +501,12 @@ mod tests {
             let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
             b.heap_budget[0] = 64 << 30;
             b.heap_budget[1] = m.memory_heaps[1].size * 3 / 4;
-            b.heap_usage[1] = h.offered(b.heap_budget[1], Reserve::Automatic);
-            assert_eq!(b.heap_budget[1] - b.heap_usage[1], margin * 2);
+            let told = h.offered(b.heap_budget[1], Reserve::Automatic);
+            assert_eq!(b.heap_budget[1] - told, margin * 4);
+            // The default allows for a client that holds twice the margin
+            // more than it is told.
+            b.heap_usage[1] = told + margin * 2;
+            assert_eq!(h.excess(&b, Reserve::Automatic), 0);
             assert_eq!(h.placement(&b, margin, 0), NativeFirst(0));
             assert_eq!(h.placement(&b, margin + 1, 0), SystemFirst(0));
         }
@@ -530,23 +539,25 @@ mod tests {
         let base = h.offered(native, Reserve::Automatic);
 
         // Nothing changes before a full settling period has passed.
-        let (learned, told) = run(h, native, 1600 * MIB, Learned::SETTLE.as_secs() - 1, true);
+        // The default allows for 1536 MiB here, so 864 MiB of the habit is left.
+        let (learned, told) = run(h, native, 2400 * MIB, Learned::SETTLE.as_secs() - 1, true);
         assert_eq!((learned.extra(), told), (0, base));
 
-        // Then the habit is learned once, and it stays: the usage is back at
-        // the default budget, so there is nothing more to add.
+        // Then the rest is learned once, and it stays: the usage is back at
+        // the target, so there is nothing more to add.
         for seconds in [30, 300, 3000] {
-            let (learned, told) = run(h, native, 1600 * MIB, seconds, true);
+            let (learned, told) = run(h, native, 2400 * MIB, seconds, true);
             assert_eq!(
                 (learned.extra(), told),
-                (1600 * MIB, base - 1600 * MIB),
+                (864 * MIB, base - 864 * MIB),
                 "{seconds} s"
             );
         }
 
-        // A client that keeps to its budget, or is above it by less than the
-        // deadband, keeps the default.
-        for habit in [0, Learned::DEADBAND - 1] {
+        // A client that keeps to its budget, or is above it by what the
+        // default allows for, or by less than the deadband more, keeps the
+        // default.
+        for habit in [0, 1536 * MIB, 1536 * MIB + Learned::DEADBAND - 1] {
             let (learned, told) = run(h, native, habit, 300, true);
             assert_eq!((learned.extra(), told), (0, base), "{habit}");
         }
@@ -557,9 +568,9 @@ mod tests {
         let mut m = layout();
         m.memory_heaps[1].size = 12 << 30;
         let h = Heaps::new(&m).unwrap();
-        assert_eq!(h.learned_cap(), 3 << 30);
-        let (learned, told) = run(h, 9 << 30, 1 << 30, 3000, false);
-        assert_eq!(learned.extra(), 3 << 30);
+        assert_eq!(h.learned_cap(), 1536 * MIB);
+        let (learned, told) = run(h, 9 << 30, 3 << 30, 3000, false);
+        assert_eq!(learned.extra(), 1536 * MIB);
         assert_eq!(told, (9u64 << 30) / 2);
     }
 

@@ -327,13 +327,13 @@ mod tests {
         let check = |told, active, reserve| {
             budgets(&[seen(6000)], &[seen(told)], &[(0, active)], reserve).is_ok()
         };
-        assert!(check(4976, true, Automatic));
-        assert!(check(4976 + 100, true, Automatic));
+        assert!(check(3952, true, Automatic));
+        assert!(check(3952 + 100, true, Automatic));
         assert!(!check(6000, true, Automatic));
         assert!(check(6000, true, Bytes(0)));
         assert!(check(5700, true, Bytes(300 << 20)));
         assert!(check(6000, false, Automatic));
-        assert!(!check(4976, false, Automatic));
+        assert!(!check(3952, false, Automatic));
         let mut unknown = seen(1);
         unknown.budget = None;
         assert!(budgets(&[seen(6000)], &[unknown], &[(0, true)], Automatic).is_ok());
