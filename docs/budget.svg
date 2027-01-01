@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 264" role="img" aria-labelledby="title">
+  <title id="title">Illustrative Vulkan budgets and allocation placement</title>
+  <rect width="760" height="264" rx="16" fill="#142224"/>
+  <g font-family="sans-serif" font-size="19" fill="#eef6ff">
+    <text x="32" y="42">Driver budget</text>
+    <rect x="32" y="57" width="696" height="26" rx="5" fill="#93d1fa"/>
+    <text x="32" y="124">Budget reported by the layer</text>
+    <text x="541" y="124" fill="#ffbf83">Budget reduction</text>
+    <rect x="32" y="139" width="496" height="26" rx="5" fill="#93d1fa"/>
+    <rect x="536" y="139" width="192" height="26" rx="5" fill="#ffbf83"/>
+    <text x="32" y="206">Under pressure, eligible new allocations can use system RAM.</text>
+    <text x="32" y="237" font-size="16" fill="#bcccd5">Illustrative only. The reported heap size stays the same.</text>
+  </g>
+</svg>

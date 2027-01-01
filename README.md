@@ -1,27 +1,24 @@
-# vram-budget
+<h1 align="center"><img src="docs/banner.svg" alt="vram-budget. Helps games leave some graphics memory for your desktop." width="100%"></h1>
 
-A Vulkan layer for Linux that keeps games from filling an NVIDIA GPU's
-memory to the last byte, so the desktop can still show their window.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0b76b8" alt="License: MIT"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20NVIDIA-3d6f86" alt="Platform: Linux with an NVIDIA GPU"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/language-Rust-c2562d" alt="Written in Rust"></a>
+  <a href="https://github.com/rexllz/vram-budget/actions/workflows/checks.yml"><img src="https://img.shields.io/github/actions/workflow/status/rexllz/vram-budget/checks.yml?branch=main&amp;label=checks" alt="Automated checks"></a>
+</p>
 
-On Linux the NVIDIA driver cannot always fall back to system memory for the
-buffers a window is shown from. When a game has taken all the graphics
-memory and you switch to another window and back, the game's picture can
-freeze for good while its sound and input go on. The kernel log then says
-`Failed to allocate NVKMS memory for GEM object`.
+<p align="center">
+  <a href="#is-this-your-problem">Diagnosis</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#check-that-it-is-active">Verify</a> ·
+  <a href="docs/results.md">Results</a>
+</p>
 
-vram-budget does two things for every Vulkan program, with no list of games:
+## What is vram-budget?
 
-1. It tells the program a **lower memory budget** than the driver offers. A
-   game that sizes its texture pools from the budget stops early by itself.
-   The budget allows for a game that holds more than it is told, and drops
-   further if the game still leaves too little free.
-2. If the next allocation would still leave too little room, it puts
-   **eligible new resources in system RAM** that the GPU can reach.
-
-It is experimental. It trades texture detail and sometimes frame time for a
-picture that keeps moving. Check a game's policy on third-party layers
-before using it online. See the [test results](docs/results.md) for what has
-been measured and what has not.
+An experimental Vulkan layer for Linux desktops with an NVIDIA display GPU.
+It reports a smaller memory budget to games so the desktop has room to draw
+windows when you switch between them.
 
 ## Is this your problem?
 
@@ -31,8 +28,14 @@ been measured and what has not.
 - `journalctl -k -g 'Failed to allocate NVKMS memory'` shows entries at that
   time, and `nvidia-smi` shows almost no free memory.
 
-A frozen picture alone has many other causes. Without the kernel message
+A frozen picture alone has many possible causes. Without the kernel message
 this layer is unlikely to help.
+
+Games can ignore the reported budget. Under pressure, the layer can also
+place [eligible new allocations](#how-it-works) in system RAM. It cannot
+move existing resources or guarantee free VRAM. You may see lower texture
+detail or longer frame times. Check the game's policy on third-party
+layers before using it online.
 
 ## Install
 
@@ -45,9 +48,11 @@ cd vram-budget
 ./install.sh
 ```
 
-That is all. The layer is loaded by every Vulkan program you start from now
-on, including games that run through Proton. There is no daemon, kernel
-module, launch wrapper or game file change, and it survives reboots.
+New Vulkan applications that can see your user installation pick up the
+layer automatically. Running applications keep their current libraries.
+[Check both the active and bypassed paths](#check-that-it-is-active).
+To bypass it for one Steam launch, set `DISABLE_VRAM_BUDGET=1 %command%`
+in Launch Options.
 
 For 32-bit games too, install your distribution's multilib C toolchain and
 32-bit Vulkan loader and driver, then:
@@ -57,9 +62,10 @@ rustup target add i686-unknown-linux-gnu
 ./install.sh --with-32
 ```
 
-The plain command updates only the 64-bit copy; use `--with-32` again to
-update both. The installer builds and verifies every requested library
-before it replaces anything, and running programs keep the copy they have.
+Use `--with-32` again to update both copies. The default install updates
+only the 64-bit copy. The installer builds and verifies every requested
+library before it replaces anything.
+
 The files go to `$XDG_DATA_HOME/vulkan/implicit_layer.d`, normally
 `~/.local/share/vulkan/implicit_layer.d`, where the
 [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md#linux-layer-discovery)
@@ -126,6 +132,8 @@ one step lower had none.
 
 ## How it works
 
+![The layer reports a smaller budget to the game. Eligible new allocations can move to system RAM under pressure.](docs/budget.svg)
+
 1. Check for a graphics instance, a discrete NVIDIA GPU driving an enabled DRM
    connector and a compatible pair of device and system memory types.
 2. Report a local budget that is four times the margin below the driver's
@@ -159,6 +167,10 @@ example, related projects and a reproducible comparison.
 
 ## Development
 
+For a [bug report](https://github.com/rexllz/vram-budget/issues), include
+the Vulkan driver version, the client architecture and the outcome of both
+[activation checks](#check-that-it-is-active). Omit personal paths and device identifiers.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -174,4 +186,11 @@ directory. Set `TEST_MULTILIB=1` to exercise both architectures. Run
 
 ## License
 
-[MIT](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+
+Copyright (c) 2026 rexllz. Keep the license notice when you redistribute the code.
+If you build on it, please credit it with a link:
+
+```md
+Based on [vram-budget](https://github.com/rexllz/vram-budget) by rexllz
+```
